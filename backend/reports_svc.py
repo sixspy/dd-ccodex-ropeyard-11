@@ -4,7 +4,7 @@ from __future__ import annotations
 import sqlite3
 from typing import Any
 
-from backend import cutship_svc, proof_svc, reel_svc, twist_svc, yarn_svc
+from backend import bay_svc, cutship_svc, proof_svc, reel_svc, twist_svc, yarn_svc
 from backend.rules import DOMAIN_BLURB, handbook_sections
 
 
@@ -14,6 +14,7 @@ def dashboard(conn: sqlite3.Connection) -> dict[str, Any]:
     proofs = proof_svc.desk(conn)
     cuts = cutship_svc.desk(conn)
     inv = reel_svc.inventory(conn)
+    bay_board = bay_svc.board_summary(conn)
     return {
         "blurb": DOMAIN_BLURB.strip(),
         "lots": len(lots),
@@ -25,6 +26,15 @@ def dashboard(conn: sqlite3.Connection) -> dict[str, Any]:
         "formal_cuts": len(cuts["formal"]),
         "total_cut_m": cuts["total_cut_m"],
         "reel_residual_m": inv["total_residual_m"],
+        # ropeyard-11：占用与容量同屏，口径只认 rack_bays 落表
+        "bays": bay_board["bays"],
+        "bay_summary": {
+            "capacity": bay_board["capacity"],
+            "occupied": bay_board["occupied"],
+            "room": bay_board["room"],
+            "full_count": bay_board["full_count"],
+            "bay_count": bay_board["bay_count"],
+        },
         "handbook": handbook_sections(),
     }
 

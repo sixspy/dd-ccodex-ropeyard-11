@@ -28,7 +28,7 @@ from backend import (
     twist_svc,
     yarn_svc,
 )
-from backend.db import bootstrap
+from backend.db import bootstrap, connect as connect_db
 from backend.rules import RuleError
 
 ROOT = Path(__file__).resolve().parent
@@ -67,6 +67,11 @@ def _user(authorization: str | None = None, x_token: str | None = None, write: b
 
 @app.exception_handler(RuleError)
 async def _rule_err(_: Request, exc: RuleError):
+    # 业务拒绝时丢弃共享连接上本请求遗留的未提交写入，避免失败半笔被后续请求提交
+    try:
+        conn().rollback()
+    except sqlite3.Error:
+        pass
     return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
 
 
@@ -400,8 +405,31 @@ def api_reel_bay(
     x_token: str | None = Header(None),
 ):
     u = _user(authorization, x_token, write=True)
-    item = reel_svc.assign_bay(conn(), reel_id, body.bay_code, u["username"])
-    conn().commit()
+    # ropeyard-11 路线甲：入架写口使用独立短连接 + BEGIN IMMEDIATE，
+    # 容量校验、旧位释放、原子占额、正式入架关系、成功审计同一事务；
+    # 满位/争用败方抛 RuleError -> rollback，关系与计数同败零脏增。
+    work = connect_db()
+    try:
+        work.execute("BEGIN IMMEDIATE")
+        item = reel_svc.assign_bay(work, reel_id, body.bay_code, u["username"])
+        work.commit()
+    except RuleError as e:
+        work.rollback()
+        # 拒入留痕：满位禁入不得静默成功（审计服务独立落一笔，不再随回滚撤销）
+        try:
+            audit_svc.write(
+                work,
+                u["username"],
+                "assign_bay_denied",
+                f"reel:{reel_id}",
+                f"bay={body.bay_code} reason={e}",
+            )
+            work.commit()
+        except sqlite3.Error:
+            work.rollback()
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(e)})
+    finally:
+        work.close()
     return {"ok": True, "item": item}
 
 

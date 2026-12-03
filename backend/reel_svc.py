@@ -7,7 +7,7 @@ from typing import Any
 
 from backend import audit_svc, bay_svc, twist_svc
 from backend.db import row_dict, rows_dict
-from backend.rules import RuleError, assert_run_closed_for_proof, bay_has_room
+from backend.rules import RuleError, assert_run_closed_for_proof
 
 
 def _now() -> str:
@@ -65,18 +65,45 @@ def create_reel(
 
 
 def assign_bay(conn: sqlite3.Connection, reel_id: int, bay_code: str, actor: str) -> dict:
+    """卷盘正式入架（ropeyard-11 路线甲）。
+
+    容量校验与正式入架落表必须在调用方开启的同一数据库事务内：
+    腾旧位（若跨位）→ ``bay_svc.claim_slot`` 原子条件抢占新位
+    （``occupied<capacity`` 谓词即容量校验）→ 写 reels.rack_bay 正式
+    入架关系 → 写审计。任一步失败由调用方 rollback，入架关系与占用计数
+    同败，零脏增。并发双请求由条件 UPDATE 的行计数裁决令牌归属，
+    败方 rowcount=0 得到 RuleError。
+    """
     reel = get_reel(conn, reel_id)
     if not reel:
         raise RuleError("卷盘不存在")
-    bay = bay_svc.get_bay_by_code(conn, bay_code)
-    bay_has_room(bay)
-    old = reel.get("rack_bay") or ""
-    if old and old != bay_code:
-        bay_svc.release_one(conn, old)
-    if old != bay_code:
-        bay_svc.occupy_one(conn, bay_code)
-    conn.execute("UPDATE reels SET rack_bay=? WHERE id=?", (bay_code, reel_id))
-    audit_svc.write(conn, actor, "assign_bay", reel["reel_code"], f"bay={bay_code}")
+    code = (bay_code or "").strip()
+    if not code:
+        raise RuleError("请选择线架货位")
+    target = bay_svc.get_bay_by_code(conn, code)
+    if not target:
+        raise RuleError("线架货位不存在")
+
+    old = (reel.get("rack_bay") or "").strip()
+    if old == code:
+        # 卷盘已在该货位：幂等重提交，不得重复加占用
+        conn.execute("UPDATE reels SET rack_bay=? WHERE id=?", (code, reel_id))
+        audit_svc.write(
+            conn, actor, "assign_bay", reel["reel_code"], f"bay={code} 重复确认入架"
+        )
+        return get_reel(conn, reel_id)  # type: ignore[return-value]
+
+    if old:
+        bay_svc.release_slot(conn, old)
+    claimed = bay_svc.claim_slot(conn, code)  # 满位在此抛 RuleError，整笔待回滚
+    conn.execute("UPDATE reels SET rack_bay=? WHERE id=?", (code, reel_id))
+    audit_svc.write(
+        conn,
+        actor,
+        "assign_bay",
+        reel["reel_code"],
+        f"bay={code} occupied={int(claimed['occupied'])}/{int(claimed['capacity'])}",
+    )
     return get_reel(conn, reel_id)  # type: ignore[return-value]
 
 

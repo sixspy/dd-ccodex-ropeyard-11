@@ -20,9 +20,11 @@ def db_path() -> Path:
 def connect(path: Path | None = None) -> sqlite3.Connection:
     p = path or db_path()
     p.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(p), check_same_thread=False)
+    conn = sqlite3.connect(str(p), check_same_thread=False, timeout=10.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    # 并发入架争用下，写锁等待足够长，让原子抢占事务串行裁决而不是立即 BUSY
+    conn.execute("PRAGMA busy_timeout = 8000")
     return conn
 
 
